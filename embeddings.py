@@ -1,0 +1,101 @@
+"""Embedding providers: Gemini, OpenAI and Azure OpenAI."""
+
+import logging
+import math
+import time
+
+from .config import Settings
+
+log = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 5
+
+
+def _normalize(vector):
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def _is_retryable(exc):
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    # No HTTP status usually means a network error, which is worth retrying.
+    return not isinstance(status, int) or status == 429 or status >= 500
+
+
+class Embedder:
+    def __init__(self, settings: Settings):
+        self.provider = settings.embedding_provider
+        self.model = settings.embedding_model
+        self.dim = settings.embedding_dim
+        self.batch_size = settings.embedding_batch_size
+        self._client = self._create_client(settings)
+
+    @property
+    def model_id(self):
+        """Stored with every document so vectors from different models are never compared."""
+        return f"{self.provider}:{self.model}:{self.dim}"
+
+    def _create_client(self, settings):
+        if self.provider == "gemini":
+            from google import genai
+
+            return genai.Client()  # reads GEMINI_API_KEY or GOOGLE_API_KEY
+        if self.provider == "openai":
+            from openai import OpenAI
+
+            return OpenAI()  # reads OPENAI_API_KEY
+        from openai import AzureOpenAI
+
+        return AzureOpenAI(  # reads AZURE_OPENAI_API_KEY
+            azure_endpoint=settings.azure_openai_endpoint,
+            api_version=settings.azure_openai_api_version,
+        )
+
+    def _embed_batch(self, texts, is_query):
+        if self.provider == "gemini":
+            from google.genai import types
+
+            result = self._client.models.embed_content(
+                model=self.model,
+                contents=texts,
+                config=types.EmbedContentConfig(
+                    task_type="RETRIEVAL_QUERY" if is_query else "RETRIEVAL_DOCUMENT",
+                    output_dimensionality=self.dim,
+                ),
+            )
+            return [e.values for e in result.embeddings]
+
+        kwargs = {"model": self.model, "input": texts}
+        # Only text-embedding-3* accepts a custom size; Azure deployment names may hide the model.
+        if "text-embedding-3" in self.model or (self.provider == "azure_openai" and self.dim != 1536):
+            kwargs["dimensions"] = self.dim
+        response = self._client.embeddings.create(**kwargs)
+        return [d.embedding for d in sorted(response.data, key=lambda d: d.index)]
+
+    def _embed_with_retry(self, texts, is_query):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return self._embed_batch(texts, is_query)
+            except Exception as exc:
+                if attempt == MAX_ATTEMPTS or not _is_retryable(exc):
+                    raise
+                wait = 2 ** (attempt - 1)
+                log.warning("Embedding request failed (%s); retrying in %ss", exc, wait)
+                time.sleep(wait)
+
+    def _embed(self, texts, is_query):
+        vectors = []
+        for start in range(0, len(texts), self.batch_size):
+            batch = texts[start : start + self.batch_size]
+            for vector in self._embed_with_retry(batch, is_query):
+                if len(vector) != self.dim:
+                    raise ValueError(f"Model returned {len(vector)} dimensions, expected {self.dim}")
+                # Reduced-dimension Gemini/OpenAI vectors are not unit length; cosine needs it.
+                vectors.append(_normalize(vector))
+        return vectors
+
+    def embed_documents(self, texts):
+        return self._embed(list(texts), is_query=False)
+
+    def embed_query(self, text):
+        return self._embed([text], is_query=True)[0]
