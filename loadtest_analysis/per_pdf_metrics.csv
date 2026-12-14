@@ -1,0 +1,3 @@
+pdf_number,filename,ingestion_status,duration_seconds,resource_samples,avg_cpu_pct,peak_cpu_pct,avg_memory_pct,peak_memory_pct,avg_memory_mb,peak_memory_mb
+1,20040121077.pdf,SUCCESS,2.309,3,1.2533333333333334,3.58,3.43,6.54,134.16333333333333,255.9
+2,20190028684.pdf,SUCCESS,1.735,0,,,,,,

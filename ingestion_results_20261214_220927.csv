@@ -1,0 +1,3 @@
+filename,file_size_mb,start_timestamp,end_timestamp,duration_seconds,http_status,ingestion_status,chunks_total_after,response
+20040121077.pdf,0.209,2026-12-14T22:09:27.931969+05:30,2026-12-14T22:09:30.241342+05:30,2.309,200,SUCCESS,40,"{""saved"":[""20040121077.pdf""],""rejected"":[],""ingest"":{""added"":[""20040121077.pdf""],""updated"":[],""unchanged"":[],""skipped"":[],""failed"":[],""removed"":[],""total_chunks"":40}}"
+20190028684.pdf,3.672,2026-12-14T22:09:31.245873+05:30,2026-12-14T22:09:32.980474+05:30,1.735,200,SUCCESS,47,"{""saved"":[""20190028684.pdf""],""rejected"":[],""ingest"":{""added"":[""20190028684.pdf""],""updated"":[],""unchanged"":[],""skipped"":[],""failed"":[],""removed"":[],""total_chunks"":47}}"
