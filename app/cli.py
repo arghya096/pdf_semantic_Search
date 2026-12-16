@@ -2,6 +2,7 @@
 
   python -m app.cli ingest [--reset] [--pdf-dir DIR]
   python -m app.cli search "question" [--top-k 5] [--mode hybrid|semantic]
+  python -m app.cli ask "question" [--top-k 6] [--mode hybrid|semantic]
   python -m app.cli docs
 """
 
@@ -26,6 +27,11 @@ def main():
     p_search.add_argument("--mode", choices=["hybrid", "semantic"], default="hybrid")
     p_search.add_argument("--json", action="store_true", help="print raw JSON")
 
+    p_ask = sub.add_parser("ask", help="answer a question from the indexed PDFs with the LLM")
+    p_ask.add_argument("question")
+    p_ask.add_argument("--top-k", type=int)
+    p_ask.add_argument("--mode", choices=["hybrid", "semantic"], default="hybrid")
+
     sub.add_parser("docs", help="list indexed documents")
 
     args = parser.parse_args()
@@ -46,6 +52,20 @@ def main():
         if args.command == "docs":
             for d in kb.list_documents():
                 print(f"{d['source']:<55} {d['pages']:>4} pages {d['chunks']:>5} chunks  {d['embedding_model']}")
+            return 0
+
+        if args.command == "ask":
+            from .rag import RagService
+
+            sources = []
+            for event in RagService(kb).ask_stream(args.question, args.top_k, args.mode):
+                if event["type"] == "token":
+                    print(event["text"], end="", flush=True)
+                elif event["type"] == "sources":
+                    sources = event["sources"]
+            print("\n\nSources:")
+            for s in sources:
+                print(f"  [{s['n']}] {s['source']} p.{s['page_start']}-{s['page_end']}  similarity={s['similarity']:.3f}")
             return 0
 
         results = kb.search(args.query, args.top_k, args.mode)

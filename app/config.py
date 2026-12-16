@@ -20,6 +20,12 @@ EMBEDDING_DEFAULTS = {
 # pgvector HNSW indexes support up to 2000 dimensions for the vector type.
 MAX_INDEXED_DIM = 2000
 
+LLM_DEFAULTS = {
+    "gemini": "gemini-2.5-flash",
+    "openai": "gpt-4o-mini",
+    "azure_openai": "gpt-4o-mini",
+}
+
 
 def _env(name, default=""):
     value = os.getenv(name, "").strip()
@@ -54,6 +60,19 @@ class Settings:
     ingest_on_startup: bool
     max_upload_mb: int
     api_key: str
+    llm_provider: str
+    llm_model: str
+    llm_temperature: float
+    ask_top_k: int
+    ask_max_context_chars: int
+    ask_min_similarity: float
+
+
+def _env_float(name, default, minimum, maximum):
+    value = float(_env(name, str(default)))
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}, got {value}")
+    return value
 
 
 @lru_cache
@@ -75,6 +94,10 @@ def get_settings() -> Settings:
 
     chunk_chars = _env_int("CHUNK_CHARS", 1200, 200, 8000)
 
+    llm_provider = _env("LLM_PROVIDER", provider).lower()
+    if llm_provider not in LLM_DEFAULTS:
+        raise ValueError(f"LLM_PROVIDER must be one of {', '.join(LLM_DEFAULTS)}, got '{llm_provider}'")
+
     return Settings(
         pdf_dir=pdf_dir,
         # Empty means: use libpq variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE.
@@ -92,4 +115,10 @@ def get_settings() -> Settings:
         ingest_on_startup=_env_bool("INGEST_ON_STARTUP", True),
         max_upload_mb=_env_int("MAX_UPLOAD_MB", 50, 1, 1024),
         api_key=_env("APP_API_KEY"),
+        llm_provider=llm_provider,
+        llm_model=_env("LLM_MODEL", LLM_DEFAULTS[llm_provider]),
+        llm_temperature=_env_float("LLM_TEMPERATURE", 0.2, 0.0, 2.0),
+        ask_top_k=_env_int("ASK_TOP_K", 6, 1, 30),
+        ask_max_context_chars=_env_int("ASK_MAX_CONTEXT_CHARS", 16000, 1000, 200000),
+        ask_min_similarity=_env_float("ASK_MIN_SIMILARITY", 0.0, -1.0, 1.0),
     )

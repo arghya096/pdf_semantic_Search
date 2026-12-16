@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Semantic Search</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f8; color: #1d2733; }
+  header { background: #0b5563; color: #fff; padding: 14px 24px; }
+  header h1 { margin: 0; font-size: 20px; }
+  main { max-width: 1000px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
+  section { background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  h2 { margin: 0 0 12px; font-size: 16px; }
+  input[type=text], input[type=password], select { padding: 8px; border: 1px solid #c5ced8; border-radius: 4px; }
+  #query { width: 60%; }
+  button { padding: 8px 14px; border: 0; border-radius: 4px; background: #0b5563; color: #fff; cursor: pointer; }
+  button.secondary { background: #6b7785; }
+  button:disabled { opacity: .5; cursor: default; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 6px; border-bottom: 1px solid #e3e8ee; }
+  .result { border-left: 4px solid #0b5563; padding: 8px 12px; margin: 10px 0; background: #f9fbfc; }
+  .meta { font-size: 13px; color: #56616d; margin-bottom: 6px; }
+  .content { white-space: pre-wrap; font-size: 14px; }
+  .status { font-size: 13px; color: #56616d; margin-top: 8px; white-space: pre-wrap; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<header><h1>PDF Semantic Search</h1></header>
+<main>
+  <section>
+    <h2>Ask (LLM answer with citations)</h2>
+    <form id="ask-form" class="row">
+      <input id="question" type="text" placeholder="Ask a question; the answer is generated from your PDFs" required maxlength="2000">
+      <button type="submit">Ask</button>
+    </form>
+    <div id="ask-status" class="status"></div>
+    <div id="answer" class="content result" hidden></div>
+    <div id="answer-sources"></div>
+  </section>
+
+  <section>
+    <h2>Search</h2>
+    <form id="search-form" class="row">
+      <input id="query" type="text" placeholder="Ask a question about your PDFs" required maxlength="2000">
+      <select id="mode"><option value="hybrid">Hybrid</option><option value="semantic">Semantic</option></select>
+      <select id="top-k"><option>3</option><option selected>5</option><option>10</option></select>
+      <button type="submit">Search</button>
+    </form>
+    <div id="search-status" class="status"></div>
+    <div id="results"></div>
+  </section>
+
+  <section>
+    <h2>Documents</h2>
+    <form id="upload-form" class="row">
+      <input id="files" type="file" accept="application/pdf,.pdf" multiple required>
+      <button type="submit">Upload &amp; index</button>
+      <button type="button" class="secondary" id="reindex">Re-scan folder</button>
+      <button type="button" class="secondary" id="refresh">Refresh</button>
+    </form>
+    <div id="docs-status" class="status"></div>
+    <table>
+      <thead><tr><th>Source</th><th>Pages</th><th>Chunks</th><th>Model</th><th>Indexed</th><th></th></tr></thead>
+      <tbody id="docs"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>API key</h2>
+    <div class="row">
+      <input id="api-key" type="password" placeholder="Only needed if APP_API_KEY is set">
+      <span class="status">Kept in this browser tab only.</span>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const apiKeyInput = $("api-key");
+apiKeyInput.value = sessionStorage.getItem("apiKey") || "";
+apiKeyInput.addEventListener("change", () => sessionStorage.setItem("apiKey", apiKeyInput.value));
+
+async function api(path, options = {}) {
+  const headers = options.headers || {};
+  if (apiKeyInput.value) headers["X-API-Key"] = apiKeyInput.value;
+  const response = await fetch(path, { ...options, headers });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail ? JSON.stringify(body.detail) : response.statusText);
+  return body;
+}
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function summarize(summary) {
+  if (!summary) return "";
+  const parts = ["added", "updated", "unchanged", "skipped", "removed"]
+    .filter((k) => summary[k] && summary[k].length)
+    .map((k) => `${k}: ${summary[k].length}`);
+  (summary.failed || []).forEach((f) => parts.push(`failed: ${f.source} (${f.error})`));
+  return parts.join(" | ") + ` | total chunks: ${summary.total_chunks}`;
+}
+
+async function loadDocuments() {
+  try {
+    const data = await api("/api/documents");
+    const tbody = $("docs");
+    tbody.replaceChildren();
+    data.documents.forEach((d) => {
+      const tr = document.createElement("tr");
+      [d.source, d.pages, d.chunks, d.embedding_model, new Date(d.ingested_at).toLocaleString()]
+        .forEach((v) => tr.appendChild(el("td", String(v))));
+      const td = document.createElement("td");
+      const del = el("button", "Delete", "secondary");
+      del.onclick = async () => {
+        if (!confirm(`Delete ${d.source}?`)) return;
+        try { await api(`/api/documents/${encodeURIComponent(d.source)}`, { method: "DELETE" }); }
+        catch (e) { $("docs-status").textContent = e.message; }
+        loadDocuments();
+      };
+      td.appendChild(del);
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    });
+    let status = data.ingest_running ? "Indexing in progress..." : `${data.documents.length} document(s) indexed.`;
+    if (data.last_ingest) status += `\nLast run: ${summarize(data.last_ingest)}`;
+    $("docs-status").textContent = status;
+    if (data.ingest_running) setTimeout(loadDocuments, 3000);
+  } catch (e) {
+    $("docs-status").textContent = e.message;
+  }
+}
+
+$("search-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const results = $("results");
+  results.replaceChildren();
+  $("search-status").textContent = "Searching...";
+  try {
+    const data = await api("/api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: $("query").value, mode: $("mode").value, top_k: Number($("top-k").value) }),
+    });
+    $("search-status").textContent = `${data.results.length} result(s)`;
+    data.results.forEach((r, i) => {
+      const box = el("div", undefined, "result");
+      const pages = r.page_start === r.page_end ? `p.${r.page_start}` : `pp.${r.page_start}-${r.page_end}`;
+      box.appendChild(el("div", `#${i + 1}  ${r.source}  ${pages}  |  similarity ${r.similarity.toFixed(3)}`, "meta"));
+      box.appendChild(el("div", r.content, "content"));
+      results.appendChild(box);
+    });
+  } catch (e) {
+    $("search-status").textContent = e.message;
+  }
+});
+
+$("upload-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData();
+  [...$("files").files].forEach((f) => form.append("files", f));
+  $("docs-status").textContent = "Uploading and embedding...";
+  try {
+    const data = await api("/api/documents", { method: "POST", body: form });
+    const rejected = data.rejected.map((r) => `rejected: ${r.file} (${r.error})`).join("\n");
+    $("docs-status").textContent = [summarize(data.ingest), rejected].filter(Boolean).join("\n");
+    $("files").value = "";
+  } catch (e) {
+    $("docs-status").textContent = e.message;
+  }
+  loadDocuments();
+});
+
+$("reindex").addEventListener("click", async () => {
+  $("docs-status").textContent = "Re-scanning PDF folder...";
+  try { $("docs-status").textContent = summarize(await api("/api/ingest", { method: "POST" })); }
+  catch (e) { $("docs-status").textContent = e.message; }
+  loadDocuments();
+});
+$("refresh").addEventListener("click", loadDocuments);
+
+$("ask-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const answer = $("answer");
+  const sourcesBox = $("answer-sources");
+  answer.textContent = "";
+  answer.hidden = false;
+  sourcesBox.replaceChildren();
+  $("ask-status").textContent = "Retrieving passages...";
+
+  const headers = { "Content-Type": "application/json" };
+  if (apiKeyInput.value) headers["X-API-Key"] = apiKeyInput.value;
+  try {
+    const response = await fetch("/api/ask/stream", {
+      method: "POST", headers, body: JSON.stringify({ question: $("question").value }),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail ? JSON.stringify(body.detail) : response.statusText);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop();
+      for (const raw of events) {
+        if (!raw.startsWith("data: ")) continue;
+        const e = JSON.parse(raw.slice(6));
+        if (e.type === "sources") {
+          $("ask-status").textContent = `Generating answer with ${e.model} from ${e.sources.length} passage(s)...`;
+          e.sources.forEach((s) => {
+            const pages = s.page_start === s.page_end ? `p.${s.page_start}` : `pp.${s.page_start}-${s.page_end}`;
+            sourcesBox.appendChild(el("div", `[${s.n}] ${s.source} ${pages}  |  similarity ${s.similarity.toFixed(3)}`, "meta"));
+          });
+        } else if (e.type === "token") {
+          answer.textContent += e.text;
+        } else if (e.type === "error") {
+          $("ask-status").textContent = e.message;
+        } else if (e.type === "done") {
+          $("ask-status").textContent = "Done.";
+        }
+      }
+    }
+  } catch (e) {
+    $("ask-status").textContent = e.message;
+  }
+});
+loadDocuments();
+</script>
+</body>
+</html>

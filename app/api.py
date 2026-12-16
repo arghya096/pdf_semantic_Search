@@ -1,5 +1,6 @@
-"""FastAPI app: upload PDFs, (re)index them, and run semantic search."""
+"""FastAPI app: upload PDFs, (re)index them, run semantic search, and answer questions (RAG)."""
 
+import json
 import logging
 import secrets
 import threading
@@ -8,10 +9,11 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import get_settings
+from .rag import RagService
 from .service import KnowledgeBase
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -19,6 +21,7 @@ log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 kb: KnowledgeBase | None = None
+rag: RagService | None = None
 
 
 def _startup_ingest():
@@ -30,8 +33,9 @@ def _startup_ingest():
 
 @asynccontextmanager
 async def lifespan(_app):
-    global kb
+    global kb, rag
     kb = KnowledgeBase()
+    rag = RagService(kb)
     if kb.settings.ingest_on_startup:
         threading.Thread(target=_startup_ingest, name="startup-ingest", daemon=True).start()
     yield
@@ -51,7 +55,13 @@ class SearchRequest(BaseModel):
     min_similarity: float = Field(default=0.0, ge=-1.0, le=1.0)
 
 
-app = FastAPI(title="PDF Semantic Search", version="1.0.0", lifespan=lifespan)
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    top_k: int | None = Field(default=None, ge=1, le=30)
+    mode: Literal["hybrid", "semantic"] = "hybrid"
+
+
+app = FastAPI(title="PDF Semantic Search", version="1.1.0", lifespan=lifespan)
 api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 
 
@@ -66,6 +76,7 @@ def health():
     return {
         "status": "ok",
         "embedding_model": kb.embedder.model_id,
+        "llm_model": rag.model_id,
         "ingest_running": kb.ingest_running,
     }
 
@@ -116,6 +127,30 @@ def search(request: SearchRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"query": request.query, "mode": request.mode, "results": results}
+
+
+@api.post("/ask")
+def ask(request: AskRequest):
+    try:
+        return {"question": request.question, **rag.ask(request.question, request.top_k, request.mode)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api.post("/ask/stream")
+def ask_stream(request: AskRequest):
+    """Server-Sent Events: a `sources` event, then `token` events, then `done` (or `error`)."""
+
+    def events():
+        try:
+            for event in rag.ask_stream(request.question, request.top_k, request.mode):
+                yield f"data: {json.dumps(event)}\n\n"
+        except Exception as exc:
+            log.exception("Streaming answer failed")
+            message = str(exc) if isinstance(exc, ValueError) else "Answer generation failed; see server logs"
+            yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 app.include_router(api)
