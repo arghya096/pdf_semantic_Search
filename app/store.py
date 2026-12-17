@@ -3,6 +3,7 @@
 import logging
 import re
 import time
+import zlib
 from contextlib import contextmanager
 
 import numpy as np
@@ -17,7 +18,6 @@ log = logging.getLogger(__name__)
 
 RRF_K = 60
 SEARCH_CANDIDATES = 40
-INGEST_LOCK_ID = 7_301_552_019
 CONNECT_TIMEOUT_S = 60
 
 
@@ -48,6 +48,8 @@ class Store:
         self.chunks_name = f"{settings.table_prefix}_chunks"
         self.docs = sql.Identifier(self.docs_name)
         self.chunks = sql.Identifier(self.chunks_name)
+        # One lock per table set, so instances with different KB_TABLE_PREFIX ingest in parallel.
+        self.ingest_lock_id = zlib.crc32(settings.table_prefix.encode())
 
         _wait_for_database(settings.database_url)
         self.pool = ConnectionPool(
@@ -135,11 +137,11 @@ class Store:
     def ingest_lock(self):
         """Serialize ingestion across processes (API workers and CLI)."""
         with self.pool.connection() as conn:
-            conn.execute("SELECT pg_advisory_lock(%s)", (INGEST_LOCK_ID,))
+            conn.execute("SELECT pg_advisory_lock(%s)", (self.ingest_lock_id,))
             try:
                 yield
             finally:
-                conn.execute("SELECT pg_advisory_unlock(%s)", (INGEST_LOCK_ID,))
+                conn.execute("SELECT pg_advisory_unlock(%s)", (self.ingest_lock_id,))
 
     # ── Documents ─────────────────────────────────────────────────────────────
 
