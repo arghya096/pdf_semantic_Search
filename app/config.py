@@ -11,11 +11,12 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
-# provider -> (default model, default dimensions)
+# provider -> (default model, default dimensions; 0 = detect from the model)
 EMBEDDING_DEFAULTS = {
     "gemini": ("gemini-embedding-001", 768),
     "openai": ("text-embedding-3-small", 1536),
     "azure_openai": ("text-embedding-3-small", 1536),
+    "ollama": ("nomic-embed-text", 0),
 }
 # pgvector HNSW indexes support up to 2000 dimensions for the vector type.
 MAX_INDEXED_DIM = 2000
@@ -24,6 +25,15 @@ LLM_DEFAULTS = {
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4o-mini",
     "azure_openai": "gpt-4o-mini",
+    "ollama": "llama3.1:8b",
+}
+
+# Open-source embedding models are trained with task prefixes: model name -> (query, document).
+OLLAMA_EMBEDDING_PREFIXES = {
+    "nomic-embed-text": ("search_query: ", "search_document: "),
+    "embeddinggemma": ("task: search result | query: ", "title: none | text: "),
+    "mxbai-embed-large": ("Represent this sentence for searching relevant passages: ", ""),
+    "snowflake-arctic-embed": ("Represent this sentence for searching relevant passages: ", ""),
 }
 
 
@@ -66,6 +76,10 @@ class Settings:
     ask_top_k: int
     ask_max_context_chars: int
     ask_min_similarity: float
+    ollama_base_url: str
+    ollama_num_ctx: int
+    embedding_query_prefix: str
+    embedding_document_prefix: str
 
 
 def _env_float(name, default, minimum, maximum):
@@ -98,6 +112,12 @@ def get_settings() -> Settings:
     if llm_provider not in LLM_DEFAULTS:
         raise ValueError(f"LLM_PROVIDER must be one of {', '.join(LLM_DEFAULTS)}, got '{llm_provider}'")
 
+    embedding_model = _env("EMBEDDING_MODEL", default_model)
+    query_prefix, document_prefix = ("", "")
+    if provider == "ollama":
+        base_name = embedding_model.split(":")[0]
+        query_prefix, document_prefix = OLLAMA_EMBEDDING_PREFIXES.get(base_name, ("", ""))
+
     return Settings(
         pdf_dir=pdf_dir,
         # Empty means: use libpq variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE.
@@ -105,8 +125,8 @@ def get_settings() -> Settings:
         table_prefix=table_prefix,
         db_pool_size=_env_int("DB_POOL_SIZE", 5, 2, 50),
         embedding_provider=provider,
-        embedding_model=_env("EMBEDDING_MODEL", default_model),
-        embedding_dim=_env_int("EMBEDDING_DIM", default_dim, 1, MAX_INDEXED_DIM),
+        embedding_model=embedding_model,
+        embedding_dim=_env_int("EMBEDDING_DIM", default_dim, 0 if provider == "ollama" else 1, MAX_INDEXED_DIM),
         embedding_batch_size=_env_int("EMBEDDING_BATCH_SIZE", 64, 1, 100),
         azure_openai_endpoint=_env("AZURE_OPENAI_ENDPOINT"),
         azure_openai_api_version=_env("AZURE_OPENAI_API_VERSION", "2024-06-01"),
@@ -121,4 +141,9 @@ def get_settings() -> Settings:
         ask_top_k=_env_int("ASK_TOP_K", 6, 1, 30),
         ask_max_context_chars=_env_int("ASK_MAX_CONTEXT_CHARS", 16000, 1000, 200000),
         ask_min_similarity=_env_float("ASK_MIN_SIMILARITY", 0.0, -1.0, 1.0),
+        ollama_base_url=_env("OLLAMA_BASE_URL", "http://localhost:11434"),
+        ollama_num_ctx=_env_int("OLLAMA_NUM_CTX", 8192, 2048, 131072),
+        # os.getenv (not _env) so an explicitly empty value disables the prefix.
+        embedding_query_prefix=os.getenv("EMBEDDING_QUERY_PREFIX", query_prefix),
+        embedding_document_prefix=os.getenv("EMBEDDING_DOCUMENT_PREFIX", document_prefix),
     )

@@ -1,6 +1,7 @@
 """Retrieval-augmented answers: hybrid pgvector search + a LangChain chat model."""
 
 import os
+import time
 
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
@@ -35,6 +36,16 @@ def create_chat_model(settings: Settings):
         from langchain_openai import ChatOpenAI
 
         return ChatOpenAI(model=settings.llm_model, temperature=settings.llm_temperature)
+    if settings.llm_provider == "ollama":
+        from langchain_ollama import ChatOllama
+
+        return ChatOllama(
+            model=settings.llm_model,
+            base_url=settings.ollama_base_url,
+            temperature=settings.llm_temperature,
+            # Ollama's default context is too small for the retrieved passages and truncates silently.
+            num_ctx=settings.ollama_num_ctx,
+        )
     from langchain_openai import AzureChatOpenAI
 
     return AzureChatOpenAI(
@@ -47,6 +58,10 @@ def create_chat_model(settings: Settings):
 
 def _pages(r):
     return f"p.{r['page_start']}" if r["page_start"] == r["page_end"] else f"pp.{r['page_start']}-{r['page_end']}"
+
+
+def _ms(start, end):
+    return round((end - start) * 1000, 1)
 
 
 class RagService:
@@ -91,20 +106,47 @@ class RagService:
         return sources, "\n\n".join(blocks)
 
     def ask(self, question, top_k=None, mode="hybrid"):
+        start = time.perf_counter()
         sources, context = self.retrieve(question, top_k, mode)
+        retrieved = time.perf_counter()
         if not sources:
-            return {"answer": NOT_FOUND, "sources": [], "model": self.model_id}
-        answer = self.chain.invoke({"context": context, "question": question})
-        return {"answer": answer, "sources": sources, "model": self.model_id}
+            answer = NOT_FOUND
+        else:
+            answer = self.chain.invoke({"context": context, "question": question})
+        done = time.perf_counter()
+        return {
+            "answer": answer,
+            "sources": sources,
+            "model": self.model_id,
+            "embedding_model": self.kb.embedder.model_id,
+            "timings_ms": {
+                "retrieval": _ms(start, retrieved),
+                "generation": _ms(retrieved, done),
+                "total": _ms(start, done),
+            },
+        }
 
     def ask_stream(self, question, top_k=None, mode="hybrid"):
-        """Yield events: sources first, then answer tokens, then done."""
+        """Yield events: sources first, then answer tokens, then done (with timings)."""
+        start = time.perf_counter()
         sources, context = self.retrieve(question, top_k, mode)
+        retrieved = time.perf_counter()
         yield {"type": "sources", "sources": sources, "model": self.model_id}
+        first_token = None
         if not sources:
             yield {"type": "token", "text": NOT_FOUND}
         else:
             for text in self.chain.stream({"context": context, "question": question}):
                 if text:
+                    first_token = first_token or time.perf_counter()
                     yield {"type": "token", "text": text}
-        yield {"type": "done"}
+        done = time.perf_counter()
+        yield {
+            "type": "done",
+            "timings_ms": {
+                "retrieval": _ms(start, retrieved),
+                "first_token": _ms(start, first_token) if first_token else None,
+                "generation": _ms(retrieved, done),
+                "total": _ms(start, done),
+            },
+        }

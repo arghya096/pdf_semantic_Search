@@ -1,10 +1,10 @@
-"""Embedding providers: Gemini, OpenAI and Azure OpenAI."""
+"""Embedding providers: Gemini, OpenAI, Azure OpenAI and local Ollama models."""
 
 import logging
 import math
 import time
 
-from .config import Settings
+from .config import MAX_INDEXED_DIM, Settings
 
 log = logging.getLogger(__name__)
 
@@ -28,7 +28,24 @@ class Embedder:
         self.model = settings.embedding_model
         self.dim = settings.embedding_dim
         self.batch_size = settings.embedding_batch_size
+        self.query_prefix = settings.embedding_query_prefix
+        self.document_prefix = settings.embedding_document_prefix
         self._client = self._create_client(settings)
+        if self.dim == 0:
+            self.dim = self._detect_dim()
+
+    def _detect_dim(self):
+        try:
+            dim = len(self._embed_batch(["dimension probe"], is_query=True)[0])
+        except Exception as exc:
+            raise RuntimeError(
+                f"Cannot reach embedding model '{self.model}' via Ollama ({exc}). "
+                f"Is Ollama running, and was the model pulled (ollama pull {self.model})?"
+            ) from exc
+        if dim > MAX_INDEXED_DIM:
+            raise ValueError(f"{self.model} produces {dim} dimensions; HNSW supports at most {MAX_INDEXED_DIM}")
+        log.info("Embedding model %s produces %d dimensions", self.model, dim)
+        return dim
 
     @property
     def model_id(self):
@@ -44,6 +61,10 @@ class Embedder:
             from openai import OpenAI
 
             return OpenAI()  # reads OPENAI_API_KEY
+        if self.provider == "ollama":
+            from ollama import Client
+
+            return Client(host=settings.ollama_base_url)
         from openai import AzureOpenAI
 
         return AzureOpenAI(  # reads AZURE_OPENAI_API_KEY
@@ -64,6 +85,11 @@ class Embedder:
                 ),
             )
             return [e.values for e in result.embeddings]
+
+        if self.provider == "ollama":
+            prefix = self.query_prefix if is_query else self.document_prefix
+            response = self._client.embed(model=self.model, input=[prefix + t for t in texts])
+            return response["embeddings"]
 
         kwargs = {"model": self.model, "input": texts}
         # Only text-embedding-3* accepts a custom size; Azure deployment names may hide the model.
