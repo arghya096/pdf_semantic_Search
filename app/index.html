@@ -23,6 +23,8 @@
   .content { white-space: pre-wrap; font-size: 14px; }
   .status { font-size: 13px; color: #56616d; margin-top: 8px; white-space: pre-wrap; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .diff-old { color: #b71c1c; background: #ffebee; padding: 4px; }
+  .diff-new { color: #1b5e20; background: #e8f5e9; padding: 4px; }
 </style>
 </head>
 <body>
@@ -55,15 +57,33 @@
     <h2>Documents</h2>
     <form id="upload-form" class="row">
       <input id="files" type="file" accept="application/pdf,.pdf" multiple required>
+      <select id="version-of" title="Store the upload as a new version of an existing document">
+        <option value="">as new document(s)</option>
+      </select>
       <button type="submit">Upload &amp; index</button>
       <button type="button" class="secondary" id="reindex">Re-scan folder</button>
       <button type="button" class="secondary" id="refresh">Refresh</button>
     </form>
     <div id="docs-status" class="status"></div>
     <table>
-      <thead><tr><th>Source</th><th>Pages</th><th>Chunks</th><th>Model</th><th>Indexed</th><th></th></tr></thead>
+      <thead><tr><th>Source</th><th>Versions</th><th>Pages</th><th>Chunks</th><th>Model</th><th>Indexed</th><th></th></tr></thead>
       <tbody id="docs"></tbody>
     </table>
+  </section>
+
+  <section>
+    <h2>Compare versions</h2>
+    <form id="compare-form" class="row">
+      <select id="compare-source" required></select>
+      <label>from v<input id="compare-from" type="number" min="1" style="width:4em"></label>
+      <label>to v<input id="compare-to" type="number" min="1" style="width:4em"></label>
+      <input id="compare-question" type="text" placeholder="Optional: what changed about ...?" maxlength="2000" style="width:35%">
+      <button type="submit">Compare</button>
+    </form>
+    <div class="status">Leave versions empty to compare the previous version with the latest.</div>
+    <div id="compare-status" class="status"></div>
+    <div id="compare-summary" class="content result" hidden></div>
+    <div id="compare-changes"></div>
   </section>
 
   <section>
@@ -99,11 +119,21 @@ function el(tag, text, className) {
 
 function summarize(summary) {
   if (!summary) return "";
-  const parts = ["added", "updated", "unchanged", "skipped", "removed"]
+  const parts = ["added", "updated", "reembedded", "unchanged", "skipped", "removed"]
     .filter((k) => summary[k] && summary[k].length)
     .map((k) => `${k}: ${summary[k].length}`);
   (summary.failed || []).forEach((f) => parts.push(`failed: ${f.source} (${f.error})`));
+  Object.entries(summary.details || {}).forEach(([source, d]) => {
+    if (d.version) parts.push(`${source} v${d.version}: ${d.embedded} embedded, ${d.reused} reused`);
+  });
   return parts.join(" | ") + ` | total chunks: ${summary.total_chunks}`;
+}
+
+function fillSelect(select, sources, keepFirst) {
+  const current = select.value;
+  [...select.options].slice(keepFirst ? 1 : 0).forEach((o) => o.remove());
+  sources.forEach((s) => select.appendChild(el("option", s)));
+  if (sources.includes(current)) select.value = current;
 }
 
 async function loadDocuments() {
@@ -111,9 +141,13 @@ async function loadDocuments() {
     const data = await api("/api/documents");
     const tbody = $("docs");
     tbody.replaceChildren();
+    const sources = data.documents.map((d) => d.source);
+    fillSelect($("version-of"), sources, true);
+    fillSelect($("compare-source"), sources, false);
     data.documents.forEach((d) => {
       const tr = document.createElement("tr");
-      [d.source, d.pages, d.chunks, d.embedding_model, new Date(d.ingested_at).toLocaleString()]
+      const versions = `v${d.latest_version} (${d.versions.length})`;
+      [d.source, versions, d.pages, d.chunks, d.embedding_model, new Date(d.ingested_at).toLocaleString()]
         .forEach((v) => tr.appendChild(el("td", String(v))));
       const td = document.createElement("td");
       const del = el("button", "Delete", "secondary");
@@ -151,7 +185,7 @@ $("search-form").addEventListener("submit", async (event) => {
     data.results.forEach((r, i) => {
       const box = el("div", undefined, "result");
       const pages = r.page_start === r.page_end ? `p.${r.page_start}` : `pp.${r.page_start}-${r.page_end}`;
-      box.appendChild(el("div", `#${i + 1}  ${r.source}  ${pages}  |  similarity ${r.similarity.toFixed(3)}`, "meta"));
+      box.appendChild(el("div", `#${i + 1}  ${r.source} v${r.version}  ${pages}  |  similarity ${r.similarity.toFixed(3)}`, "meta"));
       box.appendChild(el("div", r.content, "content"));
       results.appendChild(box);
     });
@@ -164,9 +198,11 @@ $("upload-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = new FormData();
   [...$("files").files].forEach((f) => form.append("files", f));
+  const versionOf = $("version-of").value;
+  const url = versionOf ? `/api/documents?version_of=${encodeURIComponent(versionOf)}` : "/api/documents";
   $("docs-status").textContent = "Uploading and embedding...";
   try {
-    const data = await api("/api/documents", { method: "POST", body: form });
+    const data = await api(url, { method: "POST", body: form });
     const rejected = data.rejected.map((r) => `rejected: ${r.file} (${r.error})`).join("\n");
     $("docs-status").textContent = [summarize(data.ingest), rejected].filter(Boolean).join("\n");
     $("files").value = "";
@@ -183,6 +219,45 @@ $("reindex").addEventListener("click", async () => {
   loadDocuments();
 });
 $("refresh").addEventListener("click", loadDocuments);
+
+const span = (p) => (!p ? "-" : p[0] === p[1] ? `p.${p[0]}` : `pp.${p[0]}-${p[1]}`);
+
+$("compare-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const summaryBox = $("compare-summary");
+  const changesBox = $("compare-changes");
+  summaryBox.hidden = true;
+  changesBox.replaceChildren();
+  $("compare-status").textContent = "Comparing...";
+  const body = { source: $("compare-source").value };
+  if ($("compare-from").value) body.from_version = Number($("compare-from").value);
+  if ($("compare-to").value) body.to_version = Number($("compare-to").value);
+  if ($("compare-question").value.trim()) body.question = $("compare-question").value.trim();
+  try {
+    const r = await api("/api/compare", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const s = r.stats;
+    $("compare-status").textContent =
+      `${r.from.source} v${r.from.version} → ${r.to.source} v${r.to.version}: ` +
+      `+${s.lines_added} / -${s.lines_removed} lines in ${s.change_blocks} blocks · ` +
+      `chunks unchanged ${s.chunks_unchanged}, added ${s.chunks_added}, removed ${s.chunks_removed} · ` +
+      `${r.timings_ms.total} ms`;
+    if (r.summary) {
+      summaryBox.textContent = r.summary;
+      summaryBox.hidden = false;
+    }
+    r.changes.forEach((c, i) => {
+      const box = el("div", undefined, "result");
+      box.appendChild(el("div", `[c${i + 1}] ${c.type.toUpperCase()}  old ${span(c.old_pages)} → new ${span(c.new_pages)}`, "meta"));
+      if (c.old) box.appendChild(el("div", c.old.split("\n").map((l) => "- " + l).join("\n"), "content diff-old"));
+      if (c.new) box.appendChild(el("div", c.new.split("\n").map((l) => "+ " + l).join("\n"), "content diff-new"));
+      changesBox.appendChild(box);
+    });
+  } catch (e) {
+    $("compare-status").textContent = e.message;
+  }
+});
 
 $("ask-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -219,14 +294,16 @@ $("ask-form").addEventListener("submit", async (event) => {
           $("ask-status").textContent = `Generating answer with ${e.model} from ${e.sources.length} passage(s)...`;
           e.sources.forEach((s) => {
             const pages = s.page_start === s.page_end ? `p.${s.page_start}` : `pp.${s.page_start}-${s.page_end}`;
-            sourcesBox.appendChild(el("div", `[${s.n}] ${s.source} ${pages}  |  similarity ${s.similarity.toFixed(3)}`, "meta"));
+            sourcesBox.appendChild(el("div", `[${s.n}] ${s.source} v${s.version} ${pages}  |  similarity ${s.similarity.toFixed(3)}`, "meta"));
           });
         } else if (e.type === "token") {
           answer.textContent += e.text;
         } else if (e.type === "error") {
           $("ask-status").textContent = e.message;
         } else if (e.type === "done") {
-          $("ask-status").textContent = "Done.";
+          const t = e.timings_ms || {};
+          $("ask-status").textContent =
+            `Done. retrieval ${t.retrieval} ms · first token ${t.first_token ?? "-"} ms · total ${t.total} ms`;
         }
       }
     }

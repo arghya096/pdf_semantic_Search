@@ -63,6 +63,8 @@ class Settings:
     embedding_model: str
     embedding_dim: int
     embedding_batch_size: int
+    embedding_max_rpm: int
+    embedding_max_tpm: int
     azure_openai_endpoint: str
     azure_openai_api_version: str
     chunk_chars: int
@@ -128,6 +130,8 @@ def get_settings() -> Settings:
         embedding_model=embedding_model,
         embedding_dim=_env_int("EMBEDDING_DIM", default_dim, 0 if provider == "ollama" else 1, MAX_INDEXED_DIM),
         embedding_batch_size=_env_int("EMBEDDING_BATCH_SIZE", 64, 1, 100),
+        embedding_max_rpm=_env_int("EMBEDDING_MAX_RPM", 0, 0, 100000),
+        embedding_max_tpm=_env_int("EMBEDDING_MAX_TPM", 0, 0, 100000000),
         azure_openai_endpoint=_env("AZURE_OPENAI_ENDPOINT"),
         azure_openai_api_version=_env("AZURE_OPENAI_API_VERSION", "2024-06-01"),
         chunk_chars=chunk_chars,

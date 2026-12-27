@@ -2,13 +2,17 @@
 
 import logging
 import math
+import re
+import threading
 import time
+from collections import deque
 
 from .config import MAX_INDEXED_DIM, Settings
 
 log = logging.getLogger(__name__)
 
-MAX_ATTEMPTS = 5
+MAX_ATTEMPTS = 8
+MAX_BACKOFF_S = 90
 
 
 def _normalize(vector):
@@ -16,10 +20,56 @@ def _normalize(vector):
     return [x / norm for x in vector]
 
 
-def _is_retryable(exc):
+def _status(exc):
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return status if isinstance(status, int) else None
+
+
+def _is_retryable(exc):
+    status = _status(exc)
     # No HTTP status usually means a network error, which is worth retrying.
-    return not isinstance(status, int) or status == 429 or status >= 500
+    return status is None or status == 429 or status >= 500
+
+
+def _retry_delay(exc, attempt):
+    """Use the server's retry hint (e.g. Gemini RESOURCE_EXHAUSTED 'retryDelay': '37s') when present."""
+    match = re.search(r"retry[^0-9]{0,20}(\d+(?:\.\d+)?)\s*s", str(exc), re.IGNORECASE)
+    if match:
+        return min(float(match.group(1)) + 1, MAX_BACKOFF_S)
+    base = 10 if _status(exc) == 429 else 1
+    return min(base * 2 ** (attempt - 1), MAX_BACKOFF_S)
+
+
+def _estimate_tokens(texts):
+    return sum(len(t) for t in texts) // 4 + len(texts)
+
+
+class RateLimiter:
+    """Sliding one-minute window on requests and estimated tokens; 0 disables a limit."""
+
+    def __init__(self, max_rpm, max_tpm):
+        self.max_rpm = max_rpm
+        self.max_tpm = max_tpm
+        self._events = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self, tokens):
+        if not self.max_rpm and not self.max_tpm:
+            return
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._events and now - self._events[0][0] >= 60:
+                    self._events.popleft()
+                used = sum(t for _, t in self._events)
+                rpm_ok = not self.max_rpm or len(self._events) < self.max_rpm
+                tpm_ok = not self.max_tpm or not self._events or used + tokens <= self.max_tpm
+                if rpm_ok and tpm_ok:
+                    self._events.append((now, tokens))
+                    return
+                wait = 60 - (now - self._events[0][0]) + 0.1
+            log.info("Embedding rate limit reached; waiting %.1fs", wait)
+            time.sleep(wait)
 
 
 class Embedder:
@@ -30,6 +80,7 @@ class Embedder:
         self.batch_size = settings.embedding_batch_size
         self.query_prefix = settings.embedding_query_prefix
         self.document_prefix = settings.embedding_document_prefix
+        self._limiter = RateLimiter(settings.embedding_max_rpm, settings.embedding_max_tpm)
         self._client = self._create_client(settings)
         if self.dim == 0:
             self.dim = self._detect_dim()
@@ -99,14 +150,17 @@ class Embedder:
         return [d.embedding for d in sorted(response.data, key=lambda d: d.index)]
 
     def _embed_with_retry(self, texts, is_query):
+        tokens = _estimate_tokens(texts)
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            self._limiter.acquire(tokens)
             try:
                 return self._embed_batch(texts, is_query)
             except Exception as exc:
                 if attempt == MAX_ATTEMPTS or not _is_retryable(exc):
                     raise
-                wait = 2 ** (attempt - 1)
-                log.warning("Embedding request failed (%s); retrying in %ss", exc, wait)
+                wait = _retry_delay(exc, attempt)
+                log.warning("Embedding request failed (%s); retry %d/%d in %.0fs",
+                            str(exc)[:200], attempt, MAX_ATTEMPTS - 1, wait)
                 time.sleep(wait)
 
     def _embed(self, texts, is_query):

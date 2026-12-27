@@ -1,0 +1,304 @@
+PDF SEMANTIC SEARCH - PROJECT SUMMARY, CV LINES AND INTERVIEW PREPARATION
+==========================================================================
+
+Contents
+  1. Project summary (showcase)
+  2. CV lines
+  3. How to open the interview (2-3 minute pitch)
+  4. Likely questions and answers
+  5. Code you may be asked to walk through
+  6. Seniority questions (have an answer ready)
+  7. Before the interview - checklist
+
+
+--------------------------------------------------------------------------
+1. PROJECT SUMMARY (SHOWCASE)
+--------------------------------------------------------------------------
+
+One line
+  Drop in PDFs, ask questions, get grounded answers with page-level citations,
+  using cloud models (Gemini/OpenAI) or fully local open-source models (Ollama),
+  and see what changed between versions of a document.
+
+Stack
+  FastAPI (REST + Server-Sent Events), LangChain (LCEL), PostgreSQL 16 + pgvector
+  (HNSW, IVFFlat, GIN full-text), Gemini / OpenAI / Azure OpenAI, Ollama
+  (Llama 3.1, nomic-embed-text), psycopg 3 pool, Docker Compose, pgAdmin, pytest.
+
+AI engineering highlights
+  - RAG pipeline: PDFs -> page text -> content-defined chunks -> embeddings ->
+    pgvector. Incremental: only new or changed chunks are embedded.
+  - Hybrid retrieval in one SQL query: HNSW cosine ranking + PostgreSQL full-text
+    ranking, fused with Reciprocal Rank Fusion (finds paraphrases and exact terms).
+  - Grounded generation: answers only from retrieved passages, every claim cited
+    [n], "not in the documents" instead of guessing, streamed token by token,
+    prompt-injection guard (document text treated as data).
+  - Provider-agnostic models: Gemini, OpenAI, Azure or local Ollama for both
+    embeddings and LLM, switched by configuration.
+  - Embedding hygiene: re-normalised reduced-dimension (Matryoshka) vectors,
+    model ID stored per version, task prefixes for open-source models,
+    dimension guard at start-up.
+  - Document versioning: changed PDFs become v2, v3, ...; unchanged chunks are
+    shared between versions and embedded once; /api/compare shows a line diff
+    with page numbers and an LLM explanation of what changed.
+  - Evaluation harnesses: exact vs HNSW vs IVFFlat benchmark (recall@k, P95
+    latency, buffers per query, index size, build time) and a cloud-vs-local
+    model comparison (answers, sources, retrieval/first-token/total latency).
+  - Production touches: web UI, OpenAPI, CLI, validated uploads, optional API
+    key, rate limiting with quota-aware retries, Postgres advisory locks,
+    architecture diagram (docs/architecture.png), scaling notes for a laptop.
+
+Problems found and resolved (good interview stories)
+  - Legacy retrieval silently never ran: index saved under tools/vector_store
+    but read from <root>/vector_store, so every query fell back to hard-coded text.
+  - "0.79 similarity looks poor": modern embeddings compress cosine scores into a
+    narrow band; quality is judged by ranking (recall@k), not absolute score.
+  - Local LLM silently truncated retrieved context: Ollama's default context
+    window is small; num_ctx is now set explicitly.
+  - Docker on a Mac cannot use the Apple GPU: Ollama runs natively, containers
+    call it via host.docker.internal.
+  - Gemini RESOURCE_EXHAUSTED: a per-minute quota, not chunk size; fixed with a
+    client-side rate limiter and retries that honour the server's retry delay.
+  - Position-based chunking re-embedded whole documents after a small edit:
+    content-defined chunking keeps edits local (unit test: >= 70% chunk reuse).
+
+
+--------------------------------------------------------------------------
+2. CV LINES
+--------------------------------------------------------------------------
+
+Summary line
+  AI/platform engineer who designs and ships production AI services: self-hosted
+  RAG (LangChain, pgvector, hybrid retrieval), multi-tool agent workflows
+  (LangGraph) and edge analytics platforms; hands-on with profiling, inference
+  and vector-search benchmarking, CI/CD and secure containerised deployments,
+  taking POCs to production.
+
+Bullets
+  - Built a self-hosted RAG service over PDFs (FastAPI, LangChain, PostgreSQL +
+    pgvector) answering questions with page-level citations and streamed
+    responses.
+  - Implemented hybrid retrieval (HNSW vector search + full-text ranking fused
+    with Reciprocal Rank Fusion) in a single SQL query, replacing TF-IDF keyword
+    matching.
+  - Designed a provider-agnostic model layer (Gemini, OpenAI, Azure OpenAI,
+    local Ollama/Llama 3.1) and an evaluation harness comparing cloud vs
+    on-device models on answer quality, latency and resource use.
+  - Added document versioning with content-defined chunking so unchanged text is
+    stored and embedded once, plus LLM-explained diffs between versions.
+  - Engineered incremental, model-aware ingestion (content hashing, model
+    versioning, advisory-lock concurrency, quota-aware rate limiting).
+  - Benchmarked exact vs HNSW vs IVFFlat for recall@k, P95 latency and index
+    memory: [fill in, e.g. "HNSW ef_search=40: 0.98 recall at 4 ms vs 60 ms
+    exact on 100k x 768"].
+
+Notes
+  - Fill in the [ ] numbers after running app.benchmark and app.compare.
+  - Do not claim results you have not measured.
+
+
+--------------------------------------------------------------------------
+3. HOW TO OPEN THE INTERVIEW (2-3 MINUTES)
+--------------------------------------------------------------------------
+
+Pitch
+  "I built a self-hosted RAG service: drop in PDFs, get grounded answers with
+   page-level citations. It uses PostgreSQL with pgvector and hybrid retrieval,
+   runs on Gemini/OpenAI or fully local models via Ollama, and can explain what
+   changed between versions of a document."
+
+Walk through in this order (draw the diagram if possible)
+  1. Problem: the original prototype used TF-IDF with hard-coded categories,
+     missed paraphrased questions, and its retrieval silently never ran.
+  2. Ingestion: PDF -> page text -> content-defined chunks -> embeddings ->
+     pgvector; only new/changed chunks are embedded.
+  3. Retrieval: hybrid search (vector HNSW + full-text) fused with RRF in one
+     SQL query.
+  4. Generation: LangChain prompt restricted to sources, mandatory [n]
+     citations, abstains when nothing relevant, streams over SSE.
+  5. Engineering: versioning and diffs, swappable models, cloud-vs-local
+     comparison, index benchmark, security guardrails.
+  6. Next steps (say this yourself): reranker, labelled evaluation set,
+     observability.
+
+Then hand over
+  "Happy to go deeper on retrieval, chunking, evaluation or scaling."
+
+
+--------------------------------------------------------------------------
+4. LIKELY QUESTIONS AND ANSWERS
+--------------------------------------------------------------------------
+
+RETRIEVAL AND CHUNKING
+
+Q: Why ~1200-character chunks with 200 overlap?
+A: About 300 tokens: enough to hold one idea, small enough that one embedding
+   stays focused. The overlap prevents an idea from being cut at a boundary.
+   I would tune it with recall@k on a labelled question set, not by guessing.
+
+Q: What is special about your chunker?
+A: Boundaries are content-defined (chunk_pages in app/pdf_loader.py). A chunk
+   ends after a line whose hash marks it as a cut point (after a minimum size),
+   not at a fixed position. An edit changes only nearby chunks, so new versions
+   reuse most chunks and their embeddings. A unit test checks >= 70% reuse
+   after an insertion.
+
+Q: Why hybrid search and why RRF?
+A: Embeddings catch paraphrases but miss exact tokens (model names, codes,
+   numbers); full-text search does the opposite. RRF (score = sum of
+   1/(60 + rank)) merges the two ranked lists without calibrating their very
+   different score scales. It runs as one SQL query in Store.search
+   (app/store.py).
+
+Q: Why pgvector and not Pinecone / FAISS / Weaviate?
+A: One system holds vectors, full-text index, metadata and versions, with
+   transactions and joins (versions <-> chunks). Easy to self-host and enough
+   up to a few million vectors. At much larger scale or high QPS I would
+   consider a dedicated vector database or sharding.
+
+Q: HNSW or IVFFlat?
+A: HNSW: better recall at the same latency, no training step, but more memory
+   and slower builds. IVFFlat: smaller and faster to build, recall depends on
+   `probes`, must be built after data is loaded. app/benchmark.py measures
+   recall@k, P95 latency, index size and build time against exact search.
+
+Q: Your similarity scores are ~0.79. Is that bad?
+A: No. Modern embeddings compress cosine scores into a narrow band. Ranking
+   matters, not the absolute value. Evaluate with recall@k and set thresholds
+   from data.
+
+Q: Why normalise vectors?
+A: Gemini/OpenAI vectors reduced to fewer dimensions (Matryoshka) are no longer
+   unit length, and cosine similarity assumes unit vectors. Re-normalised in
+   app/embeddings.py.
+
+GENERATION, QUALITY AND SAFETY
+
+Q: How do you limit hallucination?
+A: The model may use only the numbered sources, must cite every claim, must say
+   when the answer is not present, and is not called at all when nothing is
+   retrieved. The response returns the exact passages, so citations can be
+   checked (app/rag.py).
+
+Q: Prompt injection from documents?
+A: Sources are wrapped in <sources> delimiters, the system prompt says document
+   text is data not instructions, and closing tags are stripped from content.
+   Next: output checks and stricter tool permissions if it becomes an agent.
+
+Q: How do you evaluate it?
+A: (Be honest.) Today: the index benchmark and the cloud-vs-local comparison
+   harness. Next: a labelled question set with recall@k and MRR for retrieval,
+   and faithfulness / answer relevance for generation (RAGAS or LLM-as-judge),
+   run on every change.
+
+Q: Why LangChain, and why so little of it?
+A: Only LCEL (prompt | model | parser): one interface for streaming and swapping
+   providers. Retrieval and storage are my own SQL, so the critical path stays
+   transparent and tunable.
+
+SYSTEMS AND SCALING
+
+Q: Where does the latency go?
+A: Each response includes timings. Retrieval (query embedding + SQL) is
+   milliseconds to a few hundred ms; generation is 1-10 s and dominates. So
+   streaming, time-to-first-token and model choice matter more than index tuning.
+
+Q: How would you scale to millions of documents or many users?
+A: Background ingestion queue (Celery/RQ) with workers; several API replicas
+   behind a load balancer; managed PostgreSQL with read replicas; halfvec to
+   halve index memory; partition by tenant; keep the index in RAM; cache query
+   embeddings and answers.
+
+Q: Multi-tenancy?
+A: Tenant ID on documents, Postgres row-level security, tenant-scoped search
+   filters. Separate table prefixes already work today.
+
+Q: How do you handle rate limits (429)?
+A: Sliding-window limiter on requests and tokens per minute; retries that use
+   the server's retry hint and only retry 429, 5xx and network errors.
+
+Q: Concurrency?
+A: A Postgres advisory lock per table set: one ingestion at a time across API
+   and CLI. Each version is written in one transaction.
+
+Q: Changing the embedding model?
+A: Each version stores its model ID; search filters by model. Re-embedding uses
+   stored page text, so old PDFs are not needed. A dimension change is detected
+   at start-up.
+
+Q: Cloud vs local models?
+A: Ollama runs natively on the Mac (Docker cannot use the Apple GPU). Local
+   models need task prefixes and an explicit context window (Ollama's default
+   silently truncates). Trade-off measured on quality, latency and memory.
+
+VERSIONING (YOUR DIFFERENTIATOR)
+
+Q: How do you store versions without duplicating everything?
+A: Chunks are keyed by a hash of their content and shared between versions via
+   kb_version_chunks; only new chunks are embedded. Page text is stored per
+   version for diffs and re-embedding.
+
+Q: How does "what changed" work?
+A: 1) Line diff (difflib) with page numbers, plus counts of unchanged / added /
+      removed chunks.
+   2) With a question: the changed chunks most similar to it are placed first.
+   3) The LLM explains the numbered changes, citing them, separating real
+      changes from wording-only edits.
+
+
+--------------------------------------------------------------------------
+5. CODE YOU MAY BE ASKED TO WALK THROUGH
+--------------------------------------------------------------------------
+
+Practise each in ~60 seconds: what it does, why it is designed that way, what
+you would change.
+
+  1. Store.search (app/store.py)
+     Hybrid SQL: two candidate lists (vector and keyword), RRF fusion, version
+     filter (EXISTS), why over-fetching and hnsw.ef_search matter with filters.
+
+  2. chunk_pages (app/pdf_loader.py)
+     Content-defined cut points, overlap handling, why edits stay local.
+
+  3. RagService.retrieve / ask_stream (app/rag.py)
+     Context budget, numbering, prompt rules, SSE events and timings.
+
+  4. KnowledgeBase._ingest_file / _embed_new_chunks (app/service.py)
+     Unchanged / new version / re-embed branches; chunk deduplication.
+
+  5. Embedder (app/embeddings.py)
+     Provider abstraction, normalisation, rate limiter, retry policy.
+
+
+--------------------------------------------------------------------------
+6. SENIORITY QUESTIONS (HAVE AN ANSWER READY)
+--------------------------------------------------------------------------
+
+Q: Hardest bug?
+A: Retrieval silently never ran (path mismatch); local LLM silently truncating
+   context; quota errors that looked like a chunk-size problem.
+
+Q: What would you do differently?
+A: Build the evaluation set first; add a reranker (retrieve 20 -> rerank -> 6);
+   layout-aware PDF parsing for tables and figures; tracing (OpenTelemetry or
+   LangSmith).
+
+Q: Known limitations?
+A: Scanned PDFs need OCR; images and tables lose structure; no reranker yet;
+   ingestion is single-threaded; no evaluation numbers yet.
+
+Q: How would you make it agentic?
+A: Expose search, ask and compare as MCP or LangGraph tools so an agent decides
+   when to retrieve, compare or ask a follow-up question.
+
+
+--------------------------------------------------------------------------
+7. BEFORE THE INTERVIEW - CHECKLIST
+--------------------------------------------------------------------------
+
+  [ ] Run app.benchmark once and note recall@k / P95 / index MB for HNSW vs exact.
+  [ ] Run app.compare once (cloud vs local) and note latency and answer quality.
+  [ ] Rehearse the 2-minute pitch.
+  [ ] Keep docs/architecture.png ready to share on screen.
+  [ ] Do not overclaim: for things not built (reranking, fine-tuning, eval
+      scores), explain how you would do them and why.
