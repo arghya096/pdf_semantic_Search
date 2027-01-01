@@ -13,7 +13,7 @@ RUN pip install -r requirements.txt
 COPY app ./app
 
 RUN useradd --system --uid 10001 --home-dir /app appuser \
-    && mkdir -p /app/data/pdfs \
+    && mkdir -p /app/data/pdfs /app/data/traces \
     && chown -R appuser /app/data
 USER appuser
 

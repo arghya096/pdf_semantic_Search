@@ -1,6 +1,14 @@
 services:
   db:
     image: pgvector/pgvector:pg16
+    # Parallel HNSW/IVFFlat builds use /dev/shm; Docker's 64 MB default is too small.
+    shm_size: 1g
+    command: >
+      postgres
+      -c shared_buffers=${PG_SHARED_BUFFERS:-1GB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-3GB}
+      -c maintenance_work_mem=${PG_MAINTENANCE_WORK_MEM:-1GB}
+      -c work_mem=${PG_WORK_MEM:-32MB}
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-kb}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -23,34 +31,88 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-kb}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-kb}
       PDF_DIR: /app/data/pdfs
+      MCP_SERVER_URL: http://mcp:8002/mcp
     volumes:
       - ./data/pdfs:/app/data/pdfs
+      - ./data/traces:/app/data/traces
     ports:
       - "${APP_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy
     restart: unless-stopped
 
-  pgadmin:
-    image: dpage/pgadmin4:latest
-    container_name: kb-pgadmin
+  # MCP server: the knowledge base as tools for the agent and for MCP clients (VS Code, Claude Desktop).
+  mcp:
+    build: .
+    command: ["python", "-m", "app.mcp_server", "--transport", "streamable-http"]
+    env_file: .env
     environment:
-      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@example.com}
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?Set PGADMIN_PASSWORD in .env}
-    ports:
-      - "127.0.0.1:${PGADMIN_PORT:-5050}:80"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kb}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-kb}
+      PDF_DIR: /app/data/pdfs
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8002"
     volumes:
-      - pgadmin_data:/var/lib/pgadmin
+      - ./data/pdfs:/app/data/pdfs
+    ports:
+      # Localhost only: the MCP endpoint has no authentication of its own.
+      - "127.0.0.1:${MCP_PORT:-8002}:8002"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy
     restart: unless-stopped
+
+  # Same app with open-source models served by Ollama on the host (Metal GPU on a Mac).
+  # docker compose --profile local up -d --build app-local
+  app-local:
+    build: .
+    profiles: ["local"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kb}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-kb}
+      PDF_DIR: /app/data/pdfs
+      KB_TABLE_PREFIX: ${LOCAL_TABLE_PREFIX:-kb_local}
+      EMBEDDING_PROVIDER: ollama
+      EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-nomic-embed-text}
+      EMBEDDING_DIM: ""
+      LLM_PROVIDER: ollama
+      LLM_MODEL: ${LOCAL_LLM_MODEL:-llama3.1:8b}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
+    volumes:
+      - ./data/pdfs:/app/data/pdfs
+    ports:
+      - "${LOCAL_APP_PORT:-8001}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Optional DB browser: docker compose --profile tools up -d pgadmin
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    profiles: ["tools"]
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@example.com}
+      # Desktop mode has no pgAdmin login; the image still requires these to be set.
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-unused-in-desktop-mode}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - ./pgadmin/servers.json:/pgadmin4/servers.json:ro
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT:-5050}:80"
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   pgdata:
   pgadmin_data:
-
-
-  
-
