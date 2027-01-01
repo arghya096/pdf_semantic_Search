@@ -6,6 +6,7 @@
   python -m app.cli docs
   python -m app.cli add-version NEW.pdf --of EXISTING.pdf
   python -m app.cli compare EXISTING.pdf [--from 1] [--to 2] [--other OTHER.pdf] [--question "..."]
+  python -m app.cli agent "question"     (needs the MCP server: python -m app.mcp_server --transport streamable-http)
 """
 
 import argparse
@@ -63,11 +64,49 @@ def main():
     p_cmp.add_argument("--no-summary", action="store_true", help="diff only, no LLM call")
     p_cmp.add_argument("--json", action="store_true")
 
+    p_agent = sub.add_parser("agent", help="research agent that plans its own searches via the MCP server")
+    p_agent.add_argument("question")
+    p_agent.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     if getattr(args, "pdf_dir", None):
         os.environ["PDF_DIR"] = os.path.abspath(args.pdf_dir)
+
+    if args.command == "agent":
+        import asyncio
+
+        from .agent import DocumentAgent
+        from .config import get_settings
+
+        agent = DocumentAgent(get_settings())
+        if args.json:
+            print(json.dumps(asyncio.run(agent.run(args.question)), indent=2, default=str))
+            return 0
+
+        async def follow():
+            async for e in agent.run_stream(args.question):
+                t = f"[{e['t_ms']:>8.0f} ms]"
+                if e["type"] == "start":
+                    print(f"{t} trace {e['trace_id']} | model {e['model']}")
+                elif e["type"] == "tools":
+                    print(f"{t} tools: {', '.join(e['available'])}")
+                elif e["type"] == "llm":
+                    print(f"{t} LLM step {e['step']} ({e['ms']:.0f} ms) -> {e['decision']}")
+                elif e["type"] == "tool_call":
+                    print(f"{t}   call {e['tool']}({json.dumps(e['args'])})")
+                elif e["type"] == "tool_result":
+                    print(f"{t}   result {e['tool']}: {e['chars']} chars in {e['ms']:.0f} ms")
+                elif e["type"] == "answer":
+                    print("\n" + e["text"] + "\n")
+                elif e["type"] == "done":
+                    print(f"{t} done | {e['llm_calls']} LLM calls | tokens {e['tokens']} | stopped={e['stopped']}")
+                elif e["type"] == "error":
+                    print(f"{t} ERROR {e['error']}")
+
+        asyncio.run(follow())
+        return 0
 
     from .service import KnowledgeBase
 

@@ -4,6 +4,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from .config import Settings, get_settings
@@ -191,10 +192,14 @@ class KnowledgeBase:
         query = (query or "").strip()
         if not query or len(query) > MAX_QUERY_CHARS:
             raise ValueError(f"Query must be 1-{MAX_QUERY_CHARS} characters")
+        start = time.perf_counter()
         vector = self.embedder.embed_query(query)
+        embedded = time.perf_counter()
         results = self.store.search(
             vector, query, self.embedder.model_id, top_k=top_k, mode=mode, version=version, source=source
         )
+        log.info("search %r: embed %.0f ms, db %.0f ms, %d results",
+                 query[:80], (embedded - start) * 1000, (time.perf_counter() - embedded) * 1000, len(results))
         return [r for r in results if r["similarity"] >= min_similarity]
 
     # ── Versions ──────────────────────────────────────────────────────────────

@@ -31,6 +31,17 @@
 <header><h1>PDF Semantic Search</h1></header>
 <main>
   <section>
+    <h2>Agent (plans its own searches via MCP tools)</h2>
+    <form id="agent-form" class="row">
+      <input id="agent-question" type="text" placeholder="Multi-part or comparison questions work best here" required maxlength="2000" style="width:60%">
+      <button type="submit">Run agent</button>
+    </form>
+    <div id="agent-status" class="status"></div>
+    <div id="agent-steps"></div>
+    <div id="agent-answer" class="content result" hidden></div>
+  </section>
+
+  <section>
     <h2>Ask (LLM answer with citations)</h2>
     <form id="ask-form" class="row">
       <input id="question" type="text" placeholder="Ask a question; the answer is generated from your PDFs" required maxlength="2000">
@@ -219,6 +230,63 @@ $("reindex").addEventListener("click", async () => {
   loadDocuments();
 });
 $("refresh").addEventListener("click", loadDocuments);
+
+$("agent-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const steps = $("agent-steps");
+  const answer = $("agent-answer");
+  steps.replaceChildren();
+  answer.hidden = true;
+  $("agent-status").textContent = "Agent is working...";
+  const headers = { "Content-Type": "application/json" };
+  if (apiKeyInput.value) headers["X-API-Key"] = apiKeyInput.value;
+  const line = (text, cls) => steps.appendChild(el("div", text, cls || "meta"));
+  try {
+    const response = await fetch("/api/agent/stream", {
+      method: "POST", headers, body: JSON.stringify({ question: $("agent-question").value }),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail ? JSON.stringify(body.detail) : response.statusText);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split("\n\n");
+      buffer = chunks.pop();
+      for (const raw of chunks) {
+        if (!raw.startsWith("data: ")) continue;
+        const e = JSON.parse(raw.slice(6));
+        const t = `[${Math.round(e.t_ms)} ms]`;
+        if (e.type === "start") line(`${t} trace ${e.trace_id} · ${e.model}`);
+        else if (e.type === "tools") line(`${t} tools: ${e.available.join(", ")}`);
+        else if (e.type === "llm") line(`${t} LLM step ${e.step} (${Math.round(e.ms)} ms) → ${e.decision}`);
+        else if (e.type === "tool_call") line(`${t}   call ${e.tool}(${JSON.stringify(e.args)})`);
+        else if (e.type === "tool_result") {
+          const box = el("div", undefined, "result");
+          box.appendChild(el("div", `${t}   result ${e.tool}: ${e.chars} chars in ${Math.round(e.ms)} ms`, "meta"));
+          box.appendChild(el("div", e.preview, "content"));
+          steps.appendChild(box);
+        } else if (e.type === "answer") {
+          answer.textContent = e.text;
+          answer.hidden = false;
+        } else if (e.type === "error") {
+          $("agent-status").textContent = e.error;
+        } else if (e.type === "done") {
+          $("agent-status").textContent =
+            `Done in ${Math.round(e.total_ms)} ms · ${e.llm_calls} LLM call(s) · tokens in ${e.tokens.input} / out ${e.tokens.output}` +
+            (e.stopped ? ` · stopped: ${e.stopped}` : "");
+        }
+      }
+    }
+  } catch (e) {
+    $("agent-status").textContent = e.message;
+  }
+});
 
 const span = (p) => (!p ? "-" : p[0] === p[1] ? `p.${p[0]}` : `pp.${p[0]}-${p[1]}`);
 

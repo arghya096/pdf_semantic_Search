@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Qu
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from .agent import DocumentAgent
 from .config import get_settings
 from .rag import RagService
 from .service import KnowledgeBase
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 kb: KnowledgeBase | None = None
 rag: RagService | None = None
+agent: DocumentAgent | None = None
 
 
 def _startup_ingest():
@@ -33,9 +35,10 @@ def _startup_ingest():
 
 @asynccontextmanager
 async def lifespan(_app):
-    global kb, rag
+    global kb, rag, agent
     kb = KnowledgeBase()
     rag = RagService(kb)
+    agent = DocumentAgent(kb.settings)
     if kb.settings.ingest_on_startup:
         threading.Thread(target=_startup_ingest, name="startup-ingest", daemon=True).start()
     yield
@@ -75,6 +78,10 @@ class CompareRequest(BaseModel):
     other_source: str | None = Field(default=None, max_length=500)
     question: str | None = Field(default=None, max_length=2000)
     summarize: bool = True
+
+
+class AgentRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
 
 
 app = FastAPI(title="PDF Semantic Search", version="1.2.0", lifespan=lifespan)
@@ -178,6 +185,33 @@ def compare(request: CompareRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@api.post("/agent")
+async def run_agent(request: AgentRequest):
+    """Research agent: plans its own tool calls against the MCP server and answers with citations."""
+    try:
+        return await agent.run(request.question)
+    except Exception as exc:
+        log.exception("Agent run failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Agent failed ({type(exc).__name__}); is the MCP server reachable at {kb.settings.mcp_server_url}?",
+        ) from exc
+
+
+@api.post("/agent/stream")
+async def run_agent_stream(request: AgentRequest):
+    """Server-Sent Events for each agent step: start, tools, llm, tool_call, tool_result, answer, done/error."""
+
+    async def events():
+        try:
+            async for event in agent.run_stream(request.question):
+                yield f"data: {json.dumps(event, default=str)}\n\n"
+        except Exception:
+            log.exception("Streaming agent run failed")
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 @api.post("/ask/stream")

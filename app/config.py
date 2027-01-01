@@ -82,6 +82,13 @@ class Settings:
     ollama_num_ctx: int
     embedding_query_prefix: str
     embedding_document_prefix: str
+    mcp_server_url: str
+    mcp_host: str
+    mcp_port: int
+    agent_max_steps: int
+    enable_web_tools: bool
+    web_allowed_domains: tuple
+    trace_dir: Path
 
 
 def _env_float(name, default, minimum, maximum):
@@ -109,6 +116,10 @@ def get_settings() -> Settings:
         raise ValueError(f"KB_TABLE_PREFIX must match [a-z_][a-z0-9_]*, got '{table_prefix}'")
 
     chunk_chars = _env_int("CHUNK_CHARS", 1200, 200, 8000)
+
+    trace_dir = Path(_env("TRACE_DIR", "data/traces"))
+    if not trace_dir.is_absolute():
+        trace_dir = PROJECT_ROOT / trace_dir
 
     llm_provider = _env("LLM_PROVIDER", provider).lower()
     if llm_provider not in LLM_DEFAULTS:
@@ -150,4 +161,13 @@ def get_settings() -> Settings:
         # os.getenv (not _env) so an explicitly empty value disables the prefix.
         embedding_query_prefix=os.getenv("EMBEDDING_QUERY_PREFIX", query_prefix),
         embedding_document_prefix=os.getenv("EMBEDDING_DOCUMENT_PREFIX", document_prefix),
+        mcp_server_url=_env("MCP_SERVER_URL", "http://localhost:8002/mcp"),
+        mcp_host=_env("MCP_HOST", "127.0.0.1"),
+        mcp_port=_env_int("MCP_PORT", 8002, 1, 65535),
+        agent_max_steps=_env_int("AGENT_MAX_STEPS", 8, 1, 30),
+        enable_web_tools=_env_bool("ENABLE_WEB_TOOLS", False),
+        web_allowed_domains=tuple(
+            d.strip().lower() for d in _env("WEB_ALLOWED_DOMAINS").split(",") if d.strip()
+        ),
+        trace_dir=trace_dir,
     )
